@@ -1,3 +1,4 @@
+
 require('dotenv').config()
 
 const express = require('express')
@@ -132,6 +133,252 @@ app.post('/api/auth/login', async (req, res) => {
   }
 })
 
+// ==================================================
+// SERVICE MANAGEMENT APIs
+// ==================================================
+
+// GET all services (Public API)
+app.get('/api/services', async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT * FROM services
+       WHERE is_active = TRUE
+       ORDER BY id ASC`
+    )
+
+    return res.json({
+      success: true,
+      services: result.rows,
+    })
+  } catch (error) {
+    console.error('Fetch services error:', error.message)
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to retrieve services.',
+    })
+  }
+})
+
+// GET single service (Public API)
+app.get('/api/services/:id', async (req, res) => {
+  try {
+    const id = Number(req.params.id)
+
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid service ID.',
+      })
+    }
+
+    const result = await pool.query(
+      'SELECT * FROM services WHERE id = $1 AND is_active = TRUE',
+      [id]
+    )
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'Service not found.',
+      })
+    }
+
+    return res.json({
+      success: true,
+      service: result.rows[0],
+    })
+  } catch (error) {
+    console.error('Fetch service error:', error.message)
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to retrieve service.',
+    })
+  }
+})
+
+// POST create service (Admin only)
+app.post('/api/services', authenticateAdmin, async (req, res) => {
+  try {
+    const { name, description, price, duration_minutes } = req.body
+
+    if (
+      typeof name !== 'string' ||
+      !name.trim() ||
+      typeof description !== 'string' ||
+      !description.trim() ||
+      price === undefined ||
+      !Number.isFinite(Number(price)) ||
+      Number(price) < 0 ||
+      !Number.isInteger(Number(duration_minutes)) ||
+      Number(duration_minutes) <= 0
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide valid service details.',
+      })
+    }
+
+    const result = await pool.query(
+      `INSERT INTO services (name, description, price, duration_minutes)
+       VALUES ($1, $2, $3, $4)
+       RETURNING *`,
+      [
+        name.trim(),
+        description.trim(),
+        Number(price),
+        Number(duration_minutes),
+      ]
+    )
+
+    return res.status(201).json({
+      success: true,
+      message: 'Service created successfully!',
+      service: result.rows[0],
+    })
+  } catch (error) {
+    if (error.code === '23505') {
+      return res.status(409).json({
+        success: false,
+        message: 'A service with this name already exists.',
+      })
+    }
+
+    console.error('Create service error:', error.message)
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to create service.',
+    })
+  }
+})
+
+// PUT update service (Admin only)
+app.put('/api/services/:id', authenticateAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id)
+    const { name, description, price, duration_minutes } = req.body
+
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid service ID.',
+      })
+    }
+
+    if (
+      typeof name !== 'string' ||
+      !name.trim() ||
+      typeof description !== 'string' ||
+      !description.trim() ||
+      price === undefined ||
+      !Number.isFinite(Number(price)) ||
+      Number(price) < 0 ||
+      !Number.isInteger(Number(duration_minutes)) ||
+      Number(duration_minutes) <= 0
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide valid service details.',
+      })
+    }
+
+    const result = await pool.query(
+      `UPDATE services
+       SET name = $1,
+           description = $2,
+           price = $3,
+           duration_minutes = $4,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $5
+       RETURNING *`,
+      [
+        name.trim(),
+        description.trim(),
+        Number(price),
+        Number(duration_minutes),
+        id,
+      ]
+    )
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'Service not found.',
+      })
+    }
+
+    return res.json({
+      success: true,
+      message: 'Service updated successfully!',
+      service: result.rows[0],
+    })
+  } catch (error) {
+    if (error.code === '23505') {
+      return res.status(409).json({
+        success: false,
+        message: 'A service with this name already exists.',
+      })
+    }
+
+    console.error('Update service error:', error.message)
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to update service.',
+    })
+  }
+})
+
+// DELETE service (Admin only)
+// Soft delete: service remains in database but becomes inactive.
+app.delete('/api/services/:id', authenticateAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id)
+
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid service ID.',
+      })
+    }
+
+    const result = await pool.query(
+      `UPDATE services
+       SET is_active = FALSE,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1 AND is_active = TRUE
+       RETURNING *`,
+      [id]
+    )
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'Active service not found.',
+      })
+    }
+
+    return res.json({
+      success: true,
+      message: 'Service deleted successfully!',
+      service: result.rows[0],
+    })
+  } catch (error) {
+    console.error('Delete service error:', error.message)
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to delete service.',
+    })
+  }
+})
+
+// ==================================================
+// BOOKING APIs
+// ==================================================
+
 // Create a new booking (Public API)
 app.post('/api/bookings', async (req, res) => {
   try {
@@ -209,14 +456,14 @@ app.get('/api/bookings', authenticateAdmin, async (req, res) => {
       'SELECT * FROM bookings ORDER BY created_at DESC',
     )
 
-    res.json({
+    return res.json({
       success: true,
       bookings: result.rows,
     })
   } catch (error) {
     console.error('Fetch bookings error:', error.message)
 
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: 'Unable to retrieve bookings.',
     })
