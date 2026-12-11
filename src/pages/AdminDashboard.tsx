@@ -166,6 +166,14 @@ function AdminDashboard() {
           </a>
 
           <a
+            href="/admin/services"
+            className="flex items-center gap-3 rounded-lg px-4 py-3 text-sm text-gray-300 transition hover:bg-white/10"
+          >
+            <span>🔧</span>
+            Services
+          </a>
+
+          <a
             href="/"
             className="flex items-center gap-3 rounded-lg px-4 py-3 text-sm text-gray-300 transition hover:bg-white/10"
           >

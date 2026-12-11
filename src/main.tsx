@@ -10,6 +10,7 @@ import {
 import App from './App'
 import AdminDashboard from './pages/AdminDashboard'
 import AdminBookings from './pages/AdminBookings'
+import AdminServices from './pages/AdminServices'
 import AdminLogin from './pages/AdminLogin'
 import ProtectedRoute from './components/ProtectedRoute'
 
@@ -26,6 +27,7 @@ createRoot(document.getElementById('root')!).render(
         <Route element={<ProtectedRoute />}>
           <Route path="/admin" element={<AdminDashboard />} />
           <Route path="/admin/bookings" element={<AdminBookings />} />
+          <Route path="/admin/services" element={<AdminServices />} />
         </Route>
 
         <Route path="*" element={<Navigate to="/" replace />} />
