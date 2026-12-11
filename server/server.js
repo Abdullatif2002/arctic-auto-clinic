@@ -387,24 +387,48 @@ app.post('/api/bookings', async (req, res) => {
       email,
       phone,
       registration,
-      service,
+      serviceId,
       date,
       message,
     } = req.body
 
+    const requiredFields = [customerName, email, phone, registration, date]
     if (
-      !customerName ||
-      !email ||
-      !phone ||
-      !registration ||
-      !service ||
-      !date
+      requiredFields.some((value) => typeof value !== 'string' || !value.trim()) ||
+      serviceId === undefined ||
+      serviceId === null ||
+      serviceId === ''
     ) {
       return res.status(400).json({
         success: false,
-        message: 'Please provide all required booking details.',
+        message: 'Please provide all required booking details, including a service.',
       })
     }
+
+    const parsedServiceId = Number(serviceId)
+    if (!Number.isInteger(parsedServiceId) || parsedServiceId <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please select a valid service.',
+      })
+    }
+
+    // Only active services can be booked.
+    const serviceResult = await pool.query(
+      `SELECT id, name, price, duration_minutes
+       FROM services
+       WHERE id = $1 AND is_active = TRUE`,
+      [parsedServiceId]
+    )
+
+    if (serviceResult.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'The selected service is unavailable. Please choose another service.',
+      })
+    }
+
+    const selectedService = serviceResult.rows[0]
 
     const query = `
       INSERT INTO bookings (
@@ -413,31 +437,39 @@ app.post('/api/bookings', async (req, res) => {
         phone,
         registration,
         service,
+        service_id,
         preferred_date,
         message
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
       RETURNING *;
     `
 
     const values = [
-      customerName,
-      email,
-      phone,
-      registration,
-      service,
+      customerName.trim(),
+      email.trim().toLowerCase(),
+      phone.trim(),
+      registration.trim().toUpperCase(),
+      selectedService.name,
+      selectedService.id,
       date,
-      message || null,
+      typeof message === 'string' && message.trim() ? message.trim() : null,
     ]
 
     const result = await pool.query(query, values)
+    const booking = {
+      ...result.rows[0],
+      service_name: selectedService.name,
+      service_price: selectedService.price,
+      service_duration_minutes: selectedService.duration_minutes,
+    }
 
-    console.log('New booking saved:', result.rows[0])
+    console.log('New booking saved:', booking)
 
     return res.status(201).json({
       success: true,
       message: 'Booking request saved successfully!',
-      booking: result.rows[0],
+      booking,
     })
   } catch (error) {
     console.error('Booking error:', error.message)
