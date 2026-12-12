@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS bookings (
     service VARCHAR(150) NOT NULL,
     service_id INTEGER REFERENCES services(id) ON DELETE SET NULL,
     preferred_date DATE NOT NULL,
+    preferred_time TIME,
     message TEXT,
     status VARCHAR(30) DEFAULT 'pending',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -35,3 +36,5 @@ CREATE TABLE IF NOT EXISTS admins (
 );
 
 CREATE INDEX IF NOT EXISTS idx_bookings_service_id ON bookings(service_id);
+CREATE INDEX IF NOT EXISTS idx_bookings_schedule ON bookings(preferred_date, preferred_time)
+    WHERE preferred_time IS NOT NULL AND status IN ('pending', 'approved');

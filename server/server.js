@@ -376,44 +376,131 @@ app.delete('/api/services/:id', authenticateAdmin, async (req, res) => {
 })
 
 // ==================================================
+// GARAGE SCHEDULE CONFIGURATION
+// ==================================================
+// Times use the garage's local clock (24-hour format).
+const GARAGE_SCHEDULE = {
+  0: null, // Sunday: closed
+  1: { open: '09:00', close: '17:00' },
+  2: { open: '09:00', close: '17:00' },
+  3: { open: '09:00', close: '17:00' },
+  4: { open: '09:00', close: '17:00' },
+  5: { open: '09:00', close: '17:00' },
+  6: { open: '10:00', close: '14:00' },
+}
+
+const SLOT_INTERVAL_MINUTES = 30
+
+function parseDateOnly(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return null
+  }
+
+  const [year, month, day] = value.split('-').map(Number)
+  const date = new Date(Date.UTC(year, month - 1, day))
+
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    return null
+  }
+
+  return date
+}
+
+function parseTimeToMinutes(value) {
+  if (typeof value !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) {
+    return null
+  }
+
+  const [hours, minutes] = value.split(':').map(Number)
+  return hours * 60 + minutes
+}
+
+function formatMinutesAsTime(value) {
+  const hours = Math.floor(value / 60).toString().padStart(2, '0')
+  const minutes = (value % 60).toString().padStart(2, '0')
+  return `${hours}:${minutes}`
+}
+
+function getScheduleForDate(date) {
+  return GARAGE_SCHEDULE[date.getUTCDay()]
+}
+
+function hasTimeConflict(startMinutes, durationMinutes, existingBookings) {
+  const endMinutes = startMinutes + durationMinutes
+
+  return existingBookings.some((booking) => {
+    const existingStart = parseTimeToMinutes(String(booking.preferred_time).slice(0, 5))
+    if (existingStart === null) return false
+
+    const existingEnd = existingStart + Number(booking.duration_minutes || 60)
+    return startMinutes < existingEnd && endMinutes > existingStart
+  })
+}
+
+async function getBusyBookings(client, date) {
+  const result = await client.query(
+    `SELECT b.preferred_time, COALESCE(s.duration_minutes, 60) AS duration_minutes
+     FROM bookings b
+     LEFT JOIN services s ON s.id = b.service_id
+     WHERE b.preferred_date = $1::date
+       AND b.preferred_time IS NOT NULL
+       AND b.status IN ('pending', 'approved')`,
+    [date]
+  )
+
+  return result.rows
+}
+
+function buildAvailableSlots(schedule, serviceDuration, busyBookings) {
+  const openingMinutes = parseTimeToMinutes(schedule.open)
+  const closingMinutes = parseTimeToMinutes(schedule.close)
+  const slots = []
+
+  for (
+    let start = openingMinutes;
+    start + serviceDuration <= closingMinutes;
+    start += SLOT_INTERVAL_MINUTES
+  ) {
+    if (!hasTimeConflict(start, serviceDuration, busyBookings)) {
+      slots.push({
+        startTime: formatMinutesAsTime(start),
+        endTime: formatMinutesAsTime(start + serviceDuration),
+      })
+    }
+  }
+
+  return slots
+}
+
+// ==================================================
 // BOOKING APIs
 // ==================================================
 
-// Create a new booking (Public API)
-app.post('/api/bookings', async (req, res) => {
+// Get available appointment slots for a date and service (Public API)
+app.get('/api/availability', async (req, res) => {
   try {
-    const {
-      customerName,
-      email,
-      phone,
-      registration,
-      serviceId,
-      date,
-      message,
-    } = req.body
+    const { date: requestedDate, serviceId } = req.query
+    const date = parseDateOnly(requestedDate)
+    const parsedServiceId = Number(serviceId)
 
-    const requiredFields = [customerName, email, phone, registration, date]
-    if (
-      requiredFields.some((value) => typeof value !== 'string' || !value.trim()) ||
-      serviceId === undefined ||
-      serviceId === null ||
-      serviceId === ''
-    ) {
+    if (!date) {
       return res.status(400).json({
         success: false,
-        message: 'Please provide all required booking details, including a service.',
+        message: 'Please provide a valid date in YYYY-MM-DD format.',
       })
     }
 
-    const parsedServiceId = Number(serviceId)
     if (!Number.isInteger(parsedServiceId) || parsedServiceId <= 0) {
       return res.status(400).json({
         success: false,
-        message: 'Please select a valid service.',
+        message: 'Please provide a valid service ID.',
       })
     }
 
-    // Only active services can be booked.
     const serviceResult = await pool.query(
       `SELECT id, name, price, duration_minutes
        FROM services
@@ -428,10 +515,172 @@ app.post('/api/bookings', async (req, res) => {
       })
     }
 
-    const selectedService = serviceResult.rows[0]
+    const todayResult = await pool.query('SELECT CURRENT_DATE::text AS today')
+    if (requestedDate < todayResult.rows[0].today) {
+      return res.status(400).json({
+        success: false,
+        message: 'Appointments cannot be scheduled in the past.',
+      })
+    }
 
-    const query = `
-      INSERT INTO bookings (
+    const schedule = getScheduleForDate(date)
+    if (!schedule) {
+      return res.json({
+        success: true,
+        date: requestedDate,
+        isOpen: false,
+        openingTime: null,
+        closingTime: null,
+        service: serviceResult.rows[0],
+        slotIntervalMinutes: SLOT_INTERVAL_MINUTES,
+        availableSlots: [],
+        message: 'The garage is closed on Sundays.',
+      })
+    }
+
+    const busyBookings = await getBusyBookings(pool, requestedDate)
+    const service = serviceResult.rows[0]
+    const availableSlots = buildAvailableSlots(
+      schedule,
+      Number(service.duration_minutes),
+      busyBookings
+    )
+
+    return res.json({
+      success: true,
+      date: requestedDate,
+      isOpen: true,
+      openingTime: schedule.open,
+      closingTime: schedule.close,
+      service,
+      slotIntervalMinutes: SLOT_INTERVAL_MINUTES,
+      availableSlots,
+    })
+  } catch (error) {
+    console.error('Fetch availability error:', error.message)
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to retrieve appointment availability.',
+    })
+  }
+})
+
+// Create a new booking (Public API)
+app.post('/api/bookings', async (req, res) => {
+  const client = await pool.connect()
+
+  try {
+    const {
+      customerName,
+      email,
+      phone,
+      registration,
+      serviceId,
+      date,
+      time,
+      message,
+    } = req.body
+
+    const requiredFields = [customerName, email, phone, registration, date, time]
+    if (
+      requiredFields.some((value) => typeof value !== 'string' || !value.trim()) ||
+      serviceId === undefined ||
+      serviceId === null ||
+      serviceId === ''
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide all required booking details, including service, date, and time.',
+      })
+    }
+
+    const parsedServiceId = Number(serviceId)
+    const requestedTime = time.trim()
+    const startMinutes = parseTimeToMinutes(requestedTime)
+    const parsedDate = parseDateOnly(date.trim())
+
+    if (!Number.isInteger(parsedServiceId) || parsedServiceId <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please select a valid service.',
+      })
+    }
+
+    if (!parsedDate || startMinutes === null) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide a valid appointment date and time.',
+      })
+    }
+
+    const todayResult = await client.query('SELECT CURRENT_DATE::text AS today')
+    if (date.trim() < todayResult.rows[0].today) {
+      return res.status(400).json({
+        success: false,
+        message: 'Appointments cannot be scheduled in the past.',
+      })
+    }
+
+    const schedule = getScheduleForDate(parsedDate)
+    if (!schedule) {
+      return res.status(400).json({
+        success: false,
+        message: 'The garage is closed on Sundays.',
+      })
+    }
+
+    await client.query('BEGIN')
+
+    // Serialize booking attempts for the same date to prevent double booking.
+    await client.query(
+      'SELECT pg_advisory_xact_lock(hashtext($1)::bigint)',
+      [date.trim()]
+    )
+
+    const serviceResult = await client.query(
+      `SELECT id, name, price, duration_minutes
+       FROM services
+       WHERE id = $1 AND is_active = TRUE`,
+      [parsedServiceId]
+    )
+
+    if (serviceResult.rows.length === 0) {
+      await client.query('ROLLBACK')
+      return res.status(404).json({
+        success: false,
+        message: 'The selected service is unavailable. Please choose another service.',
+      })
+    }
+
+    const selectedService = serviceResult.rows[0]
+    const durationMinutes = Number(selectedService.duration_minutes)
+    const openingMinutes = parseTimeToMinutes(schedule.open)
+    const closingMinutes = parseTimeToMinutes(schedule.close)
+
+    if (
+      startMinutes < openingMinutes ||
+      startMinutes + durationMinutes > closingMinutes ||
+      (startMinutes - openingMinutes) % SLOT_INTERVAL_MINUTES !== 0
+    ) {
+      await client.query('ROLLBACK')
+      return res.status(400).json({
+        success: false,
+        message: 'The selected time is outside the garage schedule or is not a valid appointment slot.',
+      })
+    }
+
+    const busyBookings = await getBusyBookings(client, date.trim())
+    if (hasTimeConflict(startMinutes, durationMinutes, busyBookings)) {
+      await client.query('ROLLBACK')
+      return res.status(409).json({
+        success: false,
+        message: 'This appointment time is no longer available. Please choose another time.',
+      })
+    }
+
+    const result = await client.query(
+      `INSERT INTO bookings (
         customer_name,
         email,
         phone,
@@ -439,29 +688,31 @@ app.post('/api/bookings', async (req, res) => {
         service,
         service_id,
         preferred_date,
+        preferred_time,
         message
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-      RETURNING *;
-    `
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      RETURNING *`,
+      [
+        customerName.trim(),
+        email.trim().toLowerCase(),
+        phone.trim(),
+        registration.trim().toUpperCase(),
+        selectedService.name,
+        selectedService.id,
+        date.trim(),
+        requestedTime,
+        typeof message === 'string' && message.trim() ? message.trim() : null,
+      ]
+    )
 
-    const values = [
-      customerName.trim(),
-      email.trim().toLowerCase(),
-      phone.trim(),
-      registration.trim().toUpperCase(),
-      selectedService.name,
-      selectedService.id,
-      date,
-      typeof message === 'string' && message.trim() ? message.trim() : null,
-    ]
+    await client.query('COMMIT')
 
-    const result = await pool.query(query, values)
     const booking = {
       ...result.rows[0],
       service_name: selectedService.name,
       service_price: selectedService.price,
-      service_duration_minutes: selectedService.duration_minutes,
+      service_duration_minutes: durationMinutes,
     }
 
     console.log('New booking saved:', booking)
@@ -472,12 +723,15 @@ app.post('/api/bookings', async (req, res) => {
       booking,
     })
   } catch (error) {
+    await client.query('ROLLBACK').catch(() => {})
     console.error('Booking error:', error.message)
 
     return res.status(500).json({
       success: false,
       message: 'Unable to save booking. Please try again.',
     })
+  } finally {
+    client.release()
   }
 })
 
