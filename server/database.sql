@@ -38,3 +38,18 @@ CREATE TABLE IF NOT EXISTS admins (
 CREATE INDEX IF NOT EXISTS idx_bookings_service_id ON bookings(service_id);
 CREATE INDEX IF NOT EXISTS idx_bookings_schedule ON bookings(preferred_date, preferred_time)
     WHERE preferred_time IS NOT NULL AND status IN ('pending', 'approved');
+
+
+-- Booking status audit history
+CREATE TABLE IF NOT EXISTS booking_status_history (
+    id SERIAL PRIMARY KEY,
+    booking_id INTEGER NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+    previous_status VARCHAR(30),
+    new_status VARCHAR(30) NOT NULL,
+    changed_by_admin_id INTEGER REFERENCES admins(id) ON DELETE SET NULL,
+    note TEXT,
+    changed_at TIMESTAMP WITHOUT TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_booking_status_history_booking_id
+    ON booking_status_history(booking_id, changed_at);

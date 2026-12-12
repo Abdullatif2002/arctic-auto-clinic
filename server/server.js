@@ -441,15 +441,17 @@ function hasTimeConflict(startMinutes, durationMinutes, existingBookings) {
   })
 }
 
-async function getBusyBookings(client, date) {
+async function getBusyBookings(client, date, excludeBookingId = null) {
   const result = await client.query(
-    `SELECT b.preferred_time, COALESCE(s.duration_minutes, 60) AS duration_minutes
+    `SELECT b.id, b.preferred_time,
+            COALESCE(s.duration_minutes, 60) AS duration_minutes
      FROM bookings b
      LEFT JOIN services s ON s.id = b.service_id
      WHERE b.preferred_date = $1::date
        AND b.preferred_time IS NOT NULL
-       AND b.status IN ('pending', 'approved')`,
-    [date]
+       AND b.status IN ('pending', 'approved', 'in_progress')
+       AND ($2::integer IS NULL OR b.id <> $2)`,
+    [date, excludeBookingId]
   )
 
   return result.rows
@@ -739,7 +741,12 @@ app.post('/api/bookings', async (req, res) => {
 app.get('/api/bookings', authenticateAdmin, async (req, res) => {
   try {
     const result = await pool.query(
-      'SELECT * FROM bookings ORDER BY created_at DESC',
+      `SELECT b.*, COALESCE(s.name, b.service) AS service_name,
+              s.price AS service_price,
+              s.duration_minutes AS service_duration_minutes
+       FROM bookings b
+       LEFT JOIN services s ON s.id = b.service_id
+       ORDER BY b.created_at DESC`,
     )
 
     return res.json({
@@ -756,63 +763,286 @@ app.get('/api/bookings', authenticateAdmin, async (req, res) => {
   }
 })
 
-// Update booking status (Protected API)
-app.patch(
-  '/api/bookings/:id/status',
-  authenticateAdmin,
-  async (req, res) => {
-    try {
-      const { id } = req.params
-      const { status } = req.body
+// Valid booking status transitions. Terminal statuses cannot be reopened.
+const BOOKING_STATUS_TRANSITIONS = {
+  pending: ['approved', 'rejected', 'cancelled'],
+  approved: ['in_progress', 'cancelled'],
+  in_progress: ['completed'],
+  completed: [],
+  rejected: [],
+  cancelled: [],
+}
 
-      if (!Number.isInteger(Number(id)) || Number(id) <= 0) {
-        return res.status(400).json({
+// Get the status history for one booking (Admin only)
+app.get('/api/bookings/:id/history', authenticateAdmin, async (req, res) => {
+  try {
+    const bookingId = Number(req.params.id)
+    if (!Number.isInteger(bookingId) || bookingId <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid booking ID.' })
+    }
+
+    const bookingResult = await pool.query(
+      'SELECT id FROM bookings WHERE id = $1',
+      [bookingId]
+    )
+    if (bookingResult.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Booking not found.' })
+    }
+
+    const historyResult = await pool.query(
+      `SELECT h.id, h.booking_id, h.previous_status, h.new_status,
+              h.note, h.changed_at, a.name AS changed_by
+       FROM booking_status_history h
+       LEFT JOIN admins a ON a.id = h.changed_by_admin_id
+       WHERE h.booking_id = $1
+       ORDER BY h.changed_at ASC, h.id ASC`,
+      [bookingId]
+    )
+
+    return res.json({ success: true, history: historyResult.rows })
+  } catch (error) {
+    console.error('Fetch booking history error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to retrieve booking history.' })
+  }
+})
+
+// Update booking details or reschedule it (Admin only)
+app.patch('/api/bookings/:id', authenticateAdmin, async (req, res) => {
+  const client = await pool.connect()
+
+  try {
+    const bookingId = Number(req.params.id)
+    if (!Number.isInteger(bookingId) || bookingId <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid booking ID.' })
+    }
+
+    const allowedFields = [
+      'customerName', 'email', 'phone', 'registration', 'serviceId',
+      'date', 'time', 'message',
+    ]
+    const suppliedFields = allowedFields.filter((field) =>
+      Object.prototype.hasOwnProperty.call(req.body, field)
+    )
+    if (suppliedFields.length === 0) {
+      return res.status(400).json({ success: false, message: 'Provide at least one booking field to update.' })
+    }
+
+    await client.query('BEGIN')
+    const currentResult = await client.query(
+      'SELECT * FROM bookings WHERE id = $1 FOR UPDATE',
+      [bookingId]
+    )
+    if (currentResult.rows.length === 0) {
+      await client.query('ROLLBACK')
+      return res.status(404).json({ success: false, message: 'Booking not found.' })
+    }
+    const current = currentResult.rows[0]
+
+    const customerName = req.body.customerName === undefined ? current.customer_name : req.body.customerName
+    const email = req.body.email === undefined ? current.email : req.body.email
+    const phone = req.body.phone === undefined ? current.phone : req.body.phone
+    const registration = req.body.registration === undefined ? current.registration : req.body.registration
+    const message = req.body.message === undefined ? current.message : req.body.message
+
+    if (
+      typeof customerName !== 'string' || !customerName.trim() || customerName.trim().length > 150 ||
+      typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) || email.trim().length > 150 ||
+      typeof phone !== 'string' || !phone.trim() || phone.trim().length > 30 ||
+      typeof registration !== 'string' || !registration.trim() || registration.trim().length > 30 ||
+      (message !== null && message !== undefined && typeof message !== 'string')
+    ) {
+      await client.query('ROLLBACK')
+      return res.status(400).json({ success: false, message: 'Please provide valid customer and vehicle details.' })
+    }
+
+    const scheduleChanged = ['serviceId', 'date', 'time'].some((field) =>
+      Object.prototype.hasOwnProperty.call(req.body, field)
+    )
+
+    let serviceId = current.service_id
+    let serviceName = current.service
+    let preferredDate = current.preferred_date
+    let preferredTime = current.preferred_time
+
+    if (scheduleChanged) {
+      if (['completed', 'rejected', 'cancelled'].includes(current.status)) {
+        await client.query('ROLLBACK')
+        return res.status(409).json({
           success: false,
-          message: 'Invalid booking ID.',
+          message: `A ${current.status} booking cannot be rescheduled.`,
         })
       }
 
-      const allowedStatuses = ['pending', 'approved', 'rejected']
-
-      if (!allowedStatuses.includes(status)) {
-        return res.status(400).json({
-          success: false,
-          message: 'Invalid booking status.',
-        })
+      if (req.body.serviceId !== undefined) {
+        serviceId = Number(req.body.serviceId)
+      }
+      if (!Number.isInteger(Number(serviceId)) || Number(serviceId) <= 0) {
+        await client.query('ROLLBACK')
+        return res.status(400).json({ success: false, message: 'A valid active service is required to reschedule this booking.' })
       }
 
-      const result = await pool.query(
-        `UPDATE bookings
-         SET status = $1
-         WHERE id = $2
-         RETURNING *`,
-        [status, Number(id)]
+      const serviceResult = await client.query(
+        'SELECT id, name, duration_minutes FROM services WHERE id = $1 AND is_active = TRUE',
+        [Number(serviceId)]
       )
+      if (serviceResult.rows.length === 0) {
+        await client.query('ROLLBACK')
+        return res.status(400).json({ success: false, message: 'The selected service is unavailable.' })
+      }
+      serviceId = serviceResult.rows[0].id
+      serviceName = serviceResult.rows[0].name
 
-      if (result.rows.length === 0) {
-        return res.status(404).json({
-          success: false,
-          message: 'Booking not found.',
-        })
+      const dateValue = req.body.date === undefined
+        ? String(current.preferred_date).slice(0, 10)
+        : req.body.date
+      const timeValue = req.body.time === undefined
+        ? (current.preferred_time ? String(current.preferred_time).slice(0, 5) : null)
+        : req.body.time
+      const parsedDate = parseDateOnly(dateValue)
+      const startMinutes = parseTimeToMinutes(timeValue)
+
+      if (!parsedDate || startMinutes === null) {
+        await client.query('ROLLBACK')
+        return res.status(400).json({ success: false, message: 'A valid appointment date and time are required to reschedule.' })
       }
 
-      console.log(`Booking #${id} status updated to ${status}`)
+      const todayResult = await client.query('SELECT CURRENT_DATE::text AS today')
+      if (dateValue < todayResult.rows[0].today) {
+        await client.query('ROLLBACK')
+        return res.status(400).json({ success: false, message: 'Appointments cannot be scheduled in the past.' })
+      }
 
-      return res.json({
-        success: true,
-        message: `Booking status updated to ${status}.`,
-        booking: result.rows[0],
-      })
-    } catch (error) {
-      console.error('Update booking status error:', error.message)
+      const schedule = getScheduleForDate(parsedDate)
+      if (!schedule) {
+        await client.query('ROLLBACK')
+        return res.status(400).json({ success: false, message: 'The garage is closed on Sundays.' })
+      }
 
-      return res.status(500).json({
+      const durationMinutes = Number(serviceResult.rows[0].duration_minutes)
+      const openingMinutes = parseTimeToMinutes(schedule.open)
+      const closingMinutes = parseTimeToMinutes(schedule.close)
+      if (
+        startMinutes < openingMinutes ||
+        startMinutes + durationMinutes > closingMinutes ||
+        (startMinutes - openingMinutes) % SLOT_INTERVAL_MINUTES !== 0
+      ) {
+        await client.query('ROLLBACK')
+        return res.status(400).json({ success: false, message: 'The selected time is outside the garage schedule or is not a valid appointment slot.' })
+      }
+
+      const dateStrings = [String(current.preferred_date).slice(0, 10), dateValue]
+        .filter(Boolean)
+        .filter((value, index, values) => values.indexOf(value) === index)
+        .sort()
+      for (const dateToLock of dateStrings) {
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1)::bigint)', [dateToLock])
+      }
+
+      const busyBookings = await getBusyBookings(client, dateValue, bookingId)
+      if (hasTimeConflict(startMinutes, durationMinutes, busyBookings)) {
+        await client.query('ROLLBACK')
+        return res.status(409).json({ success: false, message: 'This appointment time is no longer available. Please choose another time.' })
+      }
+
+      preferredDate = dateValue
+      preferredTime = timeValue
+    }
+
+    const updateResult = await client.query(
+      `UPDATE bookings
+       SET customer_name = $1,
+           email = $2,
+           phone = $3,
+           registration = $4,
+           message = $5,
+           service = $6,
+           service_id = $7,
+           preferred_date = $8,
+           preferred_time = $9
+       WHERE id = $10
+       RETURNING *`,
+      [
+        customerName.trim(), email.trim().toLowerCase(), phone.trim(),
+        registration.trim().toUpperCase(),
+        typeof message === 'string' && message.trim() ? message.trim() : null,
+        serviceName, serviceId, preferredDate, preferredTime, bookingId,
+      ]
+    )
+
+    await client.query('COMMIT')
+    return res.json({ success: true, message: 'Booking updated successfully.', booking: updateResult.rows[0] })
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {})
+    console.error('Update booking error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to update booking.' })
+  } finally {
+    client.release()
+  }
+})
+
+// Update booking status and record an audit entry (Admin only)
+app.patch('/api/bookings/:id/status', authenticateAdmin, async (req, res) => {
+  const client = await pool.connect()
+
+  try {
+    const bookingId = Number(req.params.id)
+    const { status, note } = req.body
+
+    if (!Number.isInteger(bookingId) || bookingId <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid booking ID.' })
+    }
+    if (!Object.prototype.hasOwnProperty.call(BOOKING_STATUS_TRANSITIONS, status)) {
+      return res.status(400).json({ success: false, message: 'Invalid booking status.' })
+    }
+    if (note !== undefined && (typeof note !== 'string' || note.length > 1000)) {
+      return res.status(400).json({ success: false, message: 'Status note must be text with at most 1000 characters.' })
+    }
+
+    await client.query('BEGIN')
+    const currentResult = await client.query(
+      'SELECT * FROM bookings WHERE id = $1 FOR UPDATE',
+      [bookingId]
+    )
+    if (currentResult.rows.length === 0) {
+      await client.query('ROLLBACK')
+      return res.status(404).json({ success: false, message: 'Booking not found.' })
+    }
+
+    const currentStatus = currentResult.rows[0].status
+    const allowedNextStatuses = BOOKING_STATUS_TRANSITIONS[currentStatus] || []
+    if (!allowedNextStatuses.includes(status)) {
+      await client.query('ROLLBACK')
+      return res.status(409).json({
         success: false,
-        message: 'Unable to update booking status.',
+        message: `Booking cannot move from ${currentStatus} to ${status}.`,
       })
     }
+
+    const updateResult = await client.query(
+      `UPDATE bookings SET status = $1 WHERE id = $2 RETURNING *`,
+      [status, bookingId]
+    )
+    await client.query(
+      `INSERT INTO booking_status_history
+         (booking_id, previous_status, new_status, changed_by_admin_id, note)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [bookingId, currentStatus, status, req.admin.id, note && note.trim() ? note.trim() : null]
+    )
+    await client.query('COMMIT')
+
+    return res.json({
+      success: true,
+      message: `Booking status updated to ${status}.`,
+      booking: updateResult.rows[0],
+    })
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {})
+    console.error('Update booking status error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to update booking status.' })
+  } finally {
+    client.release()
   }
-)
+})
 
 // Start server
 app.listen(PORT, () => {
