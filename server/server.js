@@ -7,6 +7,7 @@ const { Pool } = require('pg')
 const bcrypt = require('bcryptjs')
 const jwt = require('jsonwebtoken')
 const authenticateAdmin = require('./authMiddleware')
+const authenticateCustomer = require('./customerAuthMiddleware')
 
 const app = express()
 const PORT = 5000
@@ -106,6 +107,7 @@ app.post('/api/auth/login', async (req, res) => {
       {
         id: admin.id,
         email: admin.email,
+        role: 'admin',
       },
       process.env.JWT_SECRET,
       {
@@ -1043,6 +1045,183 @@ app.patch('/api/bookings/:id/status', authenticateAdmin, async (req, res) => {
     client.release()
   }
 })
+
+
+// ==================================================
+// CUSTOMER AUTHENTICATION & PROFILE APIs
+// ==================================================
+
+// Customer self-registration
+app.post('/api/customers/register', async (req, res) => {
+  try {
+    const { name, email, phone, password } = req.body
+    if (
+      typeof name !== 'string' || !name.trim() || name.trim().length > 150 ||
+      typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) || email.trim().length > 150 ||
+      typeof phone !== 'string' || !phone.trim() || phone.trim().length > 30 ||
+      typeof password !== 'string' || password.length < 8 || password.length > 128
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Provide a valid name, email, phone number and password (at least 8 characters).',
+      })
+    }
+
+    const normalizedEmail = email.trim().toLowerCase()
+    const passwordHash = await bcrypt.hash(password, 12)
+    const result = await pool.query(
+      `INSERT INTO customers (name, email, phone, password_hash)
+       VALUES ($1, $2, $3, $4)
+       RETURNING id, name, email, phone, profile_picture_url, created_at`,
+      [name.trim(), normalizedEmail, phone.trim(), passwordHash]
+    )
+    const customer = result.rows[0]
+    const token = jwt.sign(
+      { id: customer.id, email: customer.email, role: 'customer' },
+      process.env.JWT_SECRET,
+      { expiresIn: '2h' }
+    )
+
+    return res.status(201).json({
+      success: true,
+      message: 'Customer account created successfully.',
+      token,
+      customer,
+    })
+  } catch (error) {
+    if (error.code === '23505') {
+      return res.status(409).json({ success: false, message: 'An account with this email already exists.' })
+    }
+    console.error('Customer registration error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to create customer account.' })
+  }
+})
+
+// Customer login
+app.post('/api/customers/login', async (req, res) => {
+  try {
+    const { email, password } = req.body
+    if (typeof email !== 'string' || !email.trim() || typeof password !== 'string' || !password) {
+      return res.status(400).json({ success: false, message: 'Email and password are required.' })
+    }
+
+    const result = await pool.query(
+      `SELECT id, name, email, phone, password_hash, profile_picture_url, is_active, created_at
+       FROM customers WHERE email = $1`,
+      [email.trim().toLowerCase()]
+    )
+    if (result.rows.length === 0 || !result.rows[0].is_active) {
+      return res.status(401).json({ success: false, message: 'Invalid email or password.' })
+    }
+
+    const customer = result.rows[0]
+    const passwordMatch = await bcrypt.compare(password, customer.password_hash)
+    if (!passwordMatch) {
+      return res.status(401).json({ success: false, message: 'Invalid email or password.' })
+    }
+
+    const token = jwt.sign(
+      { id: customer.id, email: customer.email, role: 'customer' },
+      process.env.JWT_SECRET,
+      { expiresIn: '2h' }
+    )
+    delete customer.password_hash
+    delete customer.is_active
+
+    return res.json({ success: true, message: 'Login successful.', token, customer })
+  } catch (error) {
+    console.error('Customer login error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to log in. Please try again.' })
+  }
+})
+
+// Admin creates a customer account
+app.post('/api/admin/customers', authenticateAdmin, async (req, res) => {
+  try {
+    const { name, email, phone, password } = req.body
+    if (
+      typeof name !== 'string' || !name.trim() || name.trim().length > 150 ||
+      typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) || email.trim().length > 150 ||
+      typeof phone !== 'string' || !phone.trim() || phone.trim().length > 30 ||
+      typeof password !== 'string' || password.length < 8 || password.length > 128
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Provide valid customer details and an initial password of at least 8 characters.',
+      })
+    }
+
+    const passwordHash = await bcrypt.hash(password, 12)
+    const result = await pool.query(
+      `INSERT INTO customers (name, email, phone, password_hash, created_by_admin_id)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id, name, email, phone, profile_picture_url, created_at`,
+      [name.trim(), email.trim().toLowerCase(), phone.trim(), passwordHash, req.admin.id]
+    )
+
+    return res.status(201).json({
+      success: true,
+      message: 'Customer account created successfully.',
+      customer: result.rows[0],
+    })
+  } catch (error) {
+    if (error.code === '23505') {
+      return res.status(409).json({ success: false, message: 'A customer account with this email already exists.' })
+    }
+    console.error('Admin customer creation error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to create customer account.' })
+  }
+})
+
+// Get the authenticated customer's own profile
+app.get('/api/customers/me', authenticateCustomer, async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT id, name, email, phone, profile_picture_url, created_at, updated_at
+       FROM customers WHERE id = $1 AND is_active = TRUE`,
+      [req.customer.id]
+    )
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Customer account not found.' })
+    }
+    return res.json({ success: true, customer: result.rows[0] })
+  } catch (error) {
+    console.error('Fetch customer profile error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to retrieve customer profile.' })
+  }
+})
+
+// Update the authenticated customer's own basic profile
+app.patch('/api/customers/me', authenticateCustomer, async (req, res) => {
+  try {
+    const { name, phone } = req.body
+    if (
+      (name !== undefined && (typeof name !== 'string' || !name.trim() || name.trim().length > 150)) ||
+      (phone !== undefined && (typeof phone !== 'string' || !phone.trim() || phone.trim().length > 30)) ||
+      (name === undefined && phone === undefined)
+    ) {
+      return res.status(400).json({ success: false, message: 'Provide a valid name or phone number to update.' })
+    }
+
+    const result = await pool.query(
+      `UPDATE customers
+       SET name = COALESCE($1, name),
+           phone = COALESCE($2, phone),
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $3 AND is_active = TRUE
+       RETURNING id, name, email, phone, profile_picture_url, created_at, updated_at`,
+      [name === undefined ? null : name.trim(), phone === undefined ? null : phone.trim(), req.customer.id]
+    )
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Customer account not found.' })
+    }
+    return res.json({ success: true, message: 'Profile updated successfully.', customer: result.rows[0] })
+  } catch (error) {
+    console.error('Update customer profile error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to update customer profile.' })
+  }
+})
+
 
 // Start server
 app.listen(PORT, () => {
