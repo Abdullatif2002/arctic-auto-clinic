@@ -13,6 +13,9 @@ import AdminBookings from './pages/AdminBookings'
 import AdminServices from './pages/AdminServices'
 import AdminLogin from './pages/AdminLogin'
 import ProtectedRoute from './components/ProtectedRoute'
+import CustomerProtectedRoute from './components/CustomerProtectedRoute'
+import CustomerAuth from './pages/CustomerAuth'
+import CustomerProfile from './pages/CustomerProfile'
 
 import './index.css'
 
@@ -23,6 +26,13 @@ createRoot(document.getElementById('root')!).render(
         <Route path="/" element={<App />} />
 
         <Route path="/admin/login" element={<AdminLogin />} />
+
+        <Route path="/customer/login" element={<CustomerAuth />} />
+        <Route path="/customer/register" element={<CustomerAuth />} />
+
+        <Route element={<CustomerProtectedRoute />}>
+          <Route path="/customer/profile" element={<CustomerProfile />} />
+        </Route>
 
         <Route element={<ProtectedRoute />}>
           <Route path="/admin" element={<AdminDashboard />} />

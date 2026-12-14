@@ -1,9 +1,60 @@
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
+
+type CustomerSummary = {
+  id: number
+  name: string
+  email: string
+  profile_picture_url: string | null
+}
+
+const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:5000'
 
 function App() {
+  const [customer, setCustomer] = useState<CustomerSummary | null>(null)
+  const [isAccountMenuOpen, setIsAccountMenuOpen] = useState(false)
   const [bookingStatus, setBookingStatus] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
+
+  useEffect(() => {
+    const token = localStorage.getItem('customerToken')
+    if (!token) {
+      setCustomer(null)
+      return
+    }
+
+    let active = true
+    fetch(`${API_BASE}/api/customers/me`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then(async (response) => {
+        if (response.status === 401) {
+          localStorage.removeItem('customerToken')
+          throw new Error('Session expired')
+        }
+        if (!response.ok) throw new Error('Unable to load customer')
+        return response.json()
+      })
+      .then((result) => {
+        if (active && result.customer) setCustomer(result.customer)
+      })
+      .catch(() => {
+        if (active) setCustomer(null)
+      })
+
+    return () => { active = false }
+  }, [])
+
+  function handleCustomerLogout() {
+    localStorage.removeItem('customerToken')
+    setCustomer(null)
+    setIsAccountMenuOpen(false)
+  }
+
+  const customerPicture = customer?.profile_picture_url
+    ? `${API_BASE}${customer.profile_picture_url}`
+    : ''
 
   return (
     <div className="min-h-screen bg-white text-[#172b35]">
@@ -23,12 +74,64 @@ function App() {
           <a href="#contact" className="text-sm text-[#52616a] transition hover:text-[#e66b3c]">Contact</a>
         </nav>
 
-        <a
-          href="#booking-form"
-          className="inline-flex items-center justify-center rounded-lg bg-[#e66b3c] px-5 py-3.5 text-sm font-bold text-white transition hover:-translate-y-0.5 hover:bg-[#cb5428] max-sm:px-3 max-sm:py-3"
-        >
-          Book a Service
-        </a>
+        <div className="relative flex items-center gap-3">
+          {customer ? (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setIsAccountMenuOpen((open) => !open)}
+                aria-expanded={isAccountMenuOpen}
+                aria-label="Open customer account menu"
+                className="flex items-center gap-2 rounded-xl border border-[#e7eceb] bg-white py-2 pl-2 pr-3 text-left shadow-sm transition hover:border-[#e66b3c]"
+              >
+                <span className="grid h-9 w-9 shrink-0 place-items-center overflow-hidden rounded-full bg-[#fff0e9] text-sm font-extrabold text-[#d95e32]">
+                  {customerPicture ? (
+                    <img src={customerPicture} alt="" className="h-full w-full object-cover" />
+                  ) : customer.name.trim().charAt(0).toUpperCase()}
+                </span>
+                <span className="max-w-[130px] truncate text-sm font-bold text-[#172b35] max-sm:hidden">
+                  {customer.name}
+                </span>
+                <span className="text-xs text-[#697780]">⌄</span>
+              </button>
+              {isAccountMenuOpen && (
+                <div className="absolute right-0 top-[calc(100%+10px)] z-[60] w-56 rounded-xl border border-[#e7eceb] bg-white p-2 shadow-xl">
+                  <div className="border-b border-[#edf0f0] px-3 py-2">
+                    <p className="truncate text-sm font-bold text-[#172b35]">{customer.name}</p>
+                    <p className="truncate text-xs text-[#849097]">{customer.email}</p>
+                  </div>
+                  <Link
+                    to="/customer/profile"
+                    onClick={() => setIsAccountMenuOpen(false)}
+                    className="mt-1 flex items-center gap-2 rounded-lg px-3 py-2.5 text-sm font-semibold text-[#52616a] hover:bg-[#fff5f0] hover:text-[#d95e32]"
+                  >
+                    <span>♙</span> My Profile
+                  </Link>
+                  <button
+                    type="button"
+                    onClick={handleCustomerLogout}
+                    className="flex w-full items-center gap-2 rounded-lg px-3 py-2.5 text-left text-sm font-semibold text-[#52616a] hover:bg-red-50 hover:text-red-600"
+                  >
+                    <span>↪</span> Sign out
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <Link
+              to="/customer/login"
+              className="whitespace-nowrap rounded-lg border border-[#d9e0df] px-4 py-3.5 text-sm font-bold text-[#52616a] transition hover:border-[#e66b3c] hover:text-[#d95e32] max-sm:px-3 max-sm:py-3"
+            >
+              Customer Login
+            </Link>
+          )}
+          <a
+            href="#booking-form"
+            className="inline-flex items-center justify-center rounded-lg bg-[#e66b3c] px-5 py-3.5 text-sm font-bold text-white transition hover:-translate-y-0.5 hover:bg-[#cb5428] max-sm:px-3 max-sm:py-3"
+          >
+            Book a Service
+          </a>
+        </div>
       </header>
 
       <main>
