@@ -6,6 +6,9 @@ const cors = require('cors')
 const { Pool } = require('pg')
 const bcrypt = require('bcryptjs')
 const jwt = require('jsonwebtoken')
+const fs = require('fs')
+const path = require('path')
+const crypto = require('crypto')
 const authenticateAdmin = require('./authMiddleware')
 const authenticateCustomer = require('./customerAuthMiddleware')
 
@@ -18,7 +21,41 @@ app.use(
   }),
 )
 
-app.use(express.json())
+app.use(express.json({ limit: '7mb' }))
+
+// Customer profile image storage. Only generated filenames are exposed.
+const profilePictureDirectory = path.join(__dirname, 'uploads', 'profile-pictures')
+fs.mkdirSync(profilePictureDirectory, { recursive: true })
+app.use('/uploads', express.static(path.join(__dirname, 'uploads'), {
+  dotfiles: 'deny',
+  index: false,
+  maxAge: '1d',
+}))
+
+const MAX_PROFILE_PICTURE_BYTES = 5 * 1024 * 1024
+const PROFILE_PICTURE_MIME_TYPES = {
+  'image/jpeg': { extension: '.jpg', matches: (buffer) => buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff },
+  'image/png': { extension: '.png', matches: (buffer) => buffer.length >= 8 && buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) },
+  'image/webp': { extension: '.webp', matches: (buffer) => buffer.length >= 12 && buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP' },
+}
+
+function removeStoredProfilePicture(pictureUrl) {
+  if (typeof pictureUrl !== 'string') return
+  const prefix = '/uploads/profile-pictures/'
+  if (!pictureUrl.startsWith(prefix)) return
+
+  const filename = path.basename(pictureUrl)
+  if (!filename || filename !== pictureUrl.slice(prefix.length)) return
+
+  const filePath = path.resolve(profilePictureDirectory, filename)
+  if (path.dirname(filePath) !== path.resolve(profilePictureDirectory)) return
+
+  fs.unlink(filePath, (error) => {
+    if (error && error.code !== 'ENOENT') {
+      console.error('Remove profile picture error:', error.message)
+    }
+  })
+}
 
 // Validate JWT secret
 if (!process.env.JWT_SECRET) {
@@ -1219,6 +1256,133 @@ app.patch('/api/customers/me', authenticateCustomer, async (req, res) => {
   } catch (error) {
     console.error('Update customer profile error:', error.message)
     return res.status(500).json({ success: false, message: 'Unable to update customer profile.' })
+  }
+})
+
+
+// Upload or replace the authenticated customer's profile picture.
+// Request JSON: { "mimeType": "image/jpeg", "imageBase64": "<base64>" }
+app.post('/api/customers/me/profile-picture', authenticateCustomer, async (req, res) => {
+  let newFilePath = null
+
+  try {
+    const { mimeType, imageBase64 } = req.body || {}
+    const imageConfig = PROFILE_PICTURE_MIME_TYPES[mimeType]
+
+    if (!imageConfig || typeof imageBase64 !== 'string' || !imageBase64.trim()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Upload a JPEG, PNG or WebP image using mimeType and imageBase64.',
+      })
+    }
+
+    const normalizedBase64 = imageBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '')
+    if (
+      normalizedBase64.length > Math.ceil(MAX_PROFILE_PICTURE_BYTES * 4 / 3) + 4 ||
+      normalizedBase64.length % 4 !== 0 ||
+      !/^[A-Za-z0-9+/]*={0,2}$/.test(normalizedBase64)
+    ) {
+      return res.status(400).json({ success: false, message: 'Invalid image data.' })
+    }
+
+    const imageBuffer = Buffer.from(normalizedBase64, 'base64')
+    if (
+      imageBuffer.length === 0 ||
+      imageBuffer.length > MAX_PROFILE_PICTURE_BYTES ||
+      imageBuffer.toString('base64') !== normalizedBase64 ||
+      !imageConfig.matches(imageBuffer)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Image must be a valid JPEG, PNG or WebP file no larger than 5 MB.',
+      })
+    }
+
+    const filename = `${crypto.randomUUID()}${imageConfig.extension}`
+    newFilePath = path.join(profilePictureDirectory, filename)
+    await fs.promises.writeFile(newFilePath, imageBuffer, { flag: 'wx' })
+
+    const previousResult = await pool.query(
+      'SELECT profile_picture_url FROM customers WHERE id = $1 AND is_active = TRUE',
+      [req.customer.id]
+    )
+    if (previousResult.rows.length === 0) {
+      await fs.promises.unlink(newFilePath).catch(() => {})
+      newFilePath = null
+      return res.status(404).json({ success: false, message: 'Customer account not found.' })
+    }
+
+    const previousPictureUrl = previousResult.rows[0].profile_picture_url
+    const pictureUrl = `/uploads/profile-pictures/${filename}`
+    const result = await pool.query(
+      `UPDATE customers
+       SET profile_picture_url = $1,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $2 AND is_active = TRUE
+       RETURNING id, name, email, phone, profile_picture_url, created_at, updated_at`,
+      [pictureUrl, req.customer.id]
+    )
+
+    if (result.rows.length === 0) {
+      await fs.promises.unlink(newFilePath).catch(() => {})
+      newFilePath = null
+      return res.status(404).json({ success: false, message: 'Customer account not found.' })
+    }
+
+    // Remove the previous locally stored image only after the DB update succeeds.
+    if (previousPictureUrl && previousPictureUrl !== pictureUrl) {
+      removeStoredProfilePicture(previousPictureUrl)
+    }
+
+    return res.json({
+      success: true,
+      message: 'Profile picture uploaded successfully.',
+      customer: result.rows[0],
+    })
+  } catch (error) {
+    if (newFilePath) {
+      await fs.promises.unlink(newFilePath).catch(() => {})
+    }
+    console.error('Upload customer profile picture error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to upload profile picture.' })
+  }
+})
+
+// Remove the authenticated customer's profile picture.
+app.delete('/api/customers/me/profile-picture', authenticateCustomer, async (req, res) => {
+  try {
+    const previousResult = await pool.query(
+      'SELECT profile_picture_url FROM customers WHERE id = $1 AND is_active = TRUE',
+      [req.customer.id]
+    )
+    if (previousResult.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Customer account not found.' })
+    }
+    const previousPictureUrl = previousResult.rows[0].profile_picture_url
+
+    const result = await pool.query(
+      `UPDATE customers
+       SET profile_picture_url = NULL,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1 AND is_active = TRUE
+       RETURNING id, name, email, phone, profile_picture_url, created_at, updated_at`,
+      [req.customer.id]
+    )
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Customer account not found.' })
+    }
+
+    if (previousPictureUrl) removeStoredProfilePicture(previousPictureUrl)
+
+    return res.json({
+      success: true,
+      message: 'Profile picture removed successfully.',
+      customer: result.rows[0],
+    })
+  } catch (error) {
+    console.error('Remove customer profile picture error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to remove profile picture.' })
   }
 })
 
