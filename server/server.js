@@ -1260,6 +1260,228 @@ app.patch('/api/customers/me', authenticateCustomer, async (req, res) => {
 })
 
 
+
+// ==================================================
+// CUSTOMER VEHICLE MANAGEMENT APIs
+// Customers can manage only vehicles belonging to their own account.
+// ==================================================
+
+// List the authenticated customer's vehicles.
+app.get('/api/customers/me/vehicles', authenticateCustomer, async (req, res) => {
+  try {
+    const customerResult = await pool.query(
+      'SELECT id FROM customers WHERE id = $1 AND is_active = TRUE',
+      [req.customer.id]
+    )
+    if (customerResult.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Customer account not found.' })
+    }
+
+    const result = await pool.query(
+      `SELECT id, customer_id, make, model, registration, year, color, nickname,
+              created_at, updated_at
+       FROM customer_vehicles
+       WHERE customer_id = $1
+       ORDER BY created_at DESC, id DESC`,
+      [req.customer.id]
+    )
+    return res.json({ success: true, vehicles: result.rows })
+  } catch (error) {
+    console.error('Fetch customer vehicles error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to retrieve your vehicles.' })
+  }
+})
+
+// Add a vehicle to the authenticated customer's account.
+app.post('/api/customers/me/vehicles', authenticateCustomer, async (req, res) => {
+  try {
+    const { make, model, registration, year, color, nickname } = req.body || {}
+    const currentYear = new Date().getFullYear()
+    const parsedYear = year === undefined || year === null || year === '' ? null : Number(year)
+
+    if (
+      typeof make !== 'string' || !make.trim() || make.trim().length > 100 ||
+      typeof model !== 'string' || !model.trim() || model.trim().length > 100 ||
+      typeof registration !== 'string' || !registration.trim() || registration.trim().length > 30 ||
+      (parsedYear !== null && (!Number.isInteger(parsedYear) || parsedYear < 1886 || parsedYear > currentYear + 1)) ||
+      (color !== undefined && color !== null && (typeof color !== 'string' || color.trim().length > 50)) ||
+      (nickname !== undefined && nickname !== null && (typeof nickname !== 'string' || nickname.trim().length > 80))
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Provide a valid make, model and registration. Year, color and nickname must also be valid when supplied.',
+      })
+    }
+
+    const customerResult = await pool.query(
+      'SELECT id FROM customers WHERE id = $1 AND is_active = TRUE',
+      [req.customer.id]
+    )
+    if (customerResult.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Customer account not found.' })
+    }
+
+    const result = await pool.query(
+      `INSERT INTO customer_vehicles (customer_id, make, model, registration, year, color, nickname)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING id, customer_id, make, model, registration, year, color, nickname, created_at, updated_at`,
+      [
+        req.customer.id,
+        make.trim(),
+        model.trim(),
+        registration.trim().toUpperCase(),
+        parsedYear,
+        typeof color === 'string' && color.trim() ? color.trim() : null,
+        typeof nickname === 'string' && nickname.trim() ? nickname.trim() : null,
+      ]
+    )
+
+    return res.status(201).json({
+      success: true,
+      message: 'Vehicle added successfully.',
+      vehicle: result.rows[0],
+    })
+  } catch (error) {
+    if (error.code === '23505') {
+      return res.status(409).json({
+        success: false,
+        message: 'This registration number is already added to your account.',
+      })
+    }
+    console.error('Add customer vehicle error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to add this vehicle.' })
+  }
+})
+
+// Get one vehicle belonging to the authenticated customer.
+app.get('/api/customers/me/vehicles/:id', authenticateCustomer, async (req, res) => {
+  try {
+    const vehicleId = Number(req.params.id)
+    if (!Number.isInteger(vehicleId) || vehicleId <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid vehicle ID.' })
+    }
+
+    const result = await pool.query(
+      `SELECT id, customer_id, make, model, registration, year, color, nickname,
+              created_at, updated_at
+       FROM customer_vehicles
+       WHERE id = $1 AND customer_id = $2`,
+      [vehicleId, req.customer.id]
+    )
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Vehicle not found.' })
+    }
+    return res.json({ success: true, vehicle: result.rows[0] })
+  } catch (error) {
+    console.error('Fetch customer vehicle error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to retrieve this vehicle.' })
+  }
+})
+
+// Update a vehicle belonging to the authenticated customer.
+app.patch('/api/customers/me/vehicles/:id', authenticateCustomer, async (req, res) => {
+  try {
+    const vehicleId = Number(req.params.id)
+    if (!Number.isInteger(vehicleId) || vehicleId <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid vehicle ID.' })
+    }
+
+    const allowedFields = ['make', 'model', 'registration', 'year', 'color', 'nickname']
+    const suppliedFields = allowedFields.filter((field =>
+      Object.prototype.hasOwnProperty.call(req.body || {}, field)
+    ))
+    if (suppliedFields.length === 0) {
+      return res.status(400).json({ success: false, message: 'Provide at least one vehicle field to update.' })
+    }
+
+    const currentResult = await pool.query(
+      `SELECT id, customer_id, make, model, registration, year, color, nickname
+       FROM customer_vehicles
+       WHERE id = $1 AND customer_id = $2`,
+      [vehicleId, req.customer.id]
+    )
+    if (currentResult.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Vehicle not found.' })
+    }
+
+    const current = currentResult.rows[0]
+    const updated = {
+      make: req.body.make === undefined ? current.make : req.body.make,
+      model: req.body.model === undefined ? current.model : req.body.model,
+      registration: req.body.registration === undefined ? current.registration : req.body.registration,
+      year: req.body.year === undefined ? current.year : (req.body.year === '' || req.body.year === null ? null : Number(req.body.year)),
+      color: req.body.color === undefined ? current.color : req.body.color,
+      nickname: req.body.nickname === undefined ? current.nickname : req.body.nickname,
+    }
+    const currentYear = new Date().getFullYear()
+
+    if (
+      typeof updated.make !== 'string' || !updated.make.trim() || updated.make.trim().length > 100 ||
+      typeof updated.model !== 'string' || !updated.model.trim() || updated.model.trim().length > 100 ||
+      typeof updated.registration !== 'string' || !updated.registration.trim() || updated.registration.trim().length > 30 ||
+      (updated.year !== null && (!Number.isInteger(updated.year) || updated.year < 1886 || updated.year > currentYear + 1)) ||
+      (updated.color !== null && updated.color !== undefined && (typeof updated.color !== 'string' || updated.color.trim().length > 50)) ||
+      (updated.nickname !== null && updated.nickname !== undefined && (typeof updated.nickname !== 'string' || updated.nickname.trim().length > 80))
+    ) {
+      return res.status(400).json({ success: false, message: 'Please provide valid vehicle details.' })
+    }
+
+    const result = await pool.query(
+      `UPDATE customer_vehicles
+       SET make = $1, model = $2, registration = $3, year = $4,
+           color = $5, nickname = $6, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $7 AND customer_id = $8
+       RETURNING id, customer_id, make, model, registration, year, color, nickname, created_at, updated_at`,
+      [
+        updated.make.trim(),
+        updated.model.trim(),
+        updated.registration.trim().toUpperCase(),
+        updated.year,
+        typeof updated.color === 'string' && updated.color.trim() ? updated.color.trim() : null,
+        typeof updated.nickname === 'string' && updated.nickname.trim() ? updated.nickname.trim() : null,
+        vehicleId,
+        req.customer.id,
+      ]
+    )
+    return res.json({ success: true, message: 'Vehicle updated successfully.', vehicle: result.rows[0] })
+  } catch (error) {
+    if (error.code === '23505') {
+      return res.status(409).json({ success: false, message: 'This registration number is already added to your account.' })
+    }
+    console.error('Update customer vehicle error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to update this vehicle.' })
+  }
+})
+
+// Delete a vehicle belonging to the authenticated customer.
+app.delete('/api/customers/me/vehicles/:id', authenticateCustomer, async (req, res) => {
+  try {
+    const vehicleId = Number(req.params.id)
+    if (!Number.isInteger(vehicleId) || vehicleId <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid vehicle ID.' })
+    }
+
+    const result = await pool.query(
+      `DELETE FROM customer_vehicles
+       WHERE id = $1 AND customer_id = $2
+       RETURNING id, make, model, registration`,
+      [vehicleId, req.customer.id]
+    )
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Vehicle not found.' })
+    }
+    return res.json({
+      success: true,
+      message: 'Vehicle deleted successfully.',
+      vehicle: result.rows[0],
+    })
+  } catch (error) {
+    console.error('Delete customer vehicle error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to delete this vehicle.' })
+  }
+})
+
+
 // Upload or replace the authenticated customer's profile picture.
 // Request JSON: { "mimeType": "image/jpeg", "imageBase64": "<base64>" }
 app.post('/api/customers/me/profile-picture', authenticateCustomer, async (req, res) => {
