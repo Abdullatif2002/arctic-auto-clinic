@@ -188,6 +188,9 @@ function CustomerProfile() {
             Arctic<span className="text-[#e66b3c]">Auto</span>
           </Link>
           <div className="flex items-center gap-3">
+            <Link to="/customer/vehicles" className="rounded-lg bg-[#fff0e9] px-3 py-2 text-sm font-bold text-[#d95e32] transition hover:bg-[#ffe4d8]">
+              🚗 My Vehicles
+            </Link>
             <Link to="/" className="hidden rounded-lg px-3 py-2 text-sm font-semibold text-[#697780] transition hover:bg-[#f5f8f7] hover:text-[#172b35] sm:inline-flex">
               ← Back to homepage
             </Link>
