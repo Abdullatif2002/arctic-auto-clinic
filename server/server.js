@@ -623,6 +623,32 @@ app.post('/api/bookings', async (req, res) => {
       message,
     } = req.body
 
+    // If a customer token is supplied, derive the booking owner from the
+    // verified JWT and active customer record. Never trust a client-supplied ID.
+    let authenticatedCustomer = null
+    const authorization = req.headers.authorization
+    if (authorization) {
+      if (!authorization.startsWith('Bearer ')) {
+        return res.status(401).json({ success: false, message: 'Invalid customer authorization header.' })
+      }
+      try {
+        const decoded = jwt.verify(authorization.slice(7), process.env.JWT_SECRET)
+        if (decoded.role !== 'customer' || !Number.isInteger(decoded.id)) {
+          return res.status(403).json({ success: false, message: 'A customer account is required to create an authenticated booking.' })
+        }
+        const customerResult = await client.query(
+          'SELECT id, name, email, phone FROM customers WHERE id = $1 AND is_active = TRUE',
+          [decoded.id]
+        )
+        if (customerResult.rows.length === 0) {
+          return res.status(401).json({ success: false, message: 'Customer account is unavailable. Please log in again.' })
+        }
+        authenticatedCustomer = customerResult.rows[0]
+      } catch (tokenError) {
+        return res.status(401).json({ success: false, message: 'Invalid or expired customer token. Please log in again.' })
+      }
+    }
+
     const requiredFields = [customerName, email, phone, registration, date, time]
     if (
       requiredFields.some((value) => typeof value !== 'string' || !value.trim()) ||
@@ -730,20 +756,22 @@ app.post('/api/bookings', async (req, res) => {
         service_id,
         preferred_date,
         preferred_time,
-        message
+        message,
+        customer_id
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
       RETURNING *`,
       [
-        customerName.trim(),
-        email.trim().toLowerCase(),
-        phone.trim(),
+        authenticatedCustomer ? authenticatedCustomer.name : customerName.trim(),
+        authenticatedCustomer ? authenticatedCustomer.email : email.trim().toLowerCase(),
+        authenticatedCustomer ? authenticatedCustomer.phone : phone.trim(),
         registration.trim().toUpperCase(),
         selectedService.name,
         selectedService.id,
         date.trim(),
         requestedTime,
         typeof message === 'string' && message.trim() ? message.trim() : null,
+        authenticatedCustomer ? authenticatedCustomer.id : null,
       ]
     )
 
@@ -771,6 +799,179 @@ app.post('/api/bookings', async (req, res) => {
       success: false,
       message: 'Unable to save booking. Please try again.',
     })
+  } finally {
+    client.release()
+  }
+})
+
+
+// ==================================================
+// CUSTOMER BOOKING HISTORY & MANAGEMENT APIs
+// ==================================================
+
+// List bookings belonging to the authenticated customer.
+app.get('/api/customers/me/bookings', authenticateCustomer, async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT b.id, b.customer_id, b.customer_name, b.email, b.phone,
+              b.registration, b.service, b.service_id, b.preferred_date,
+              b.preferred_time, b.message, b.status, b.created_at,
+              COALESCE(s.name, b.service) AS service_name,
+              s.price AS service_price,
+              s.duration_minutes AS service_duration_minutes
+       FROM bookings b
+       LEFT JOIN services s ON s.id = b.service_id
+       WHERE b.customer_id = $1
+       ORDER BY b.created_at DESC, b.id DESC`,
+      [req.customer.id]
+    )
+    return res.json({ success: true, bookings: result.rows })
+  } catch (error) {
+    console.error('Fetch customer bookings error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to retrieve your bookings.' })
+  }
+})
+
+// Get one booking owned by the authenticated customer.
+app.get('/api/customers/me/bookings/:id', authenticateCustomer, async (req, res) => {
+  try {
+    const bookingId = Number(req.params.id)
+    if (!Number.isInteger(bookingId) || bookingId <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid booking ID.' })
+    }
+    const result = await pool.query(
+      `SELECT b.id, b.customer_id, b.customer_name, b.email, b.phone,
+              b.registration, b.service, b.service_id, b.preferred_date,
+              b.preferred_time, b.message, b.status, b.created_at,
+              COALESCE(s.name, b.service) AS service_name,
+              s.price AS service_price,
+              s.duration_minutes AS service_duration_minutes
+       FROM bookings b
+       LEFT JOIN services s ON s.id = b.service_id
+       WHERE b.id = $1 AND b.customer_id = $2`,
+      [bookingId, req.customer.id]
+    )
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Booking not found.' })
+    }
+    return res.json({ success: true, booking: result.rows[0] })
+  } catch (error) {
+    console.error('Fetch customer booking error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to retrieve this booking.' })
+  }
+})
+
+// Customer cancellation is allowed only while pending or approved.
+app.patch('/api/customers/me/bookings/:id/cancel', authenticateCustomer, async (req, res) => {
+  const client = await pool.connect()
+  try {
+    const bookingId = Number(req.params.id)
+    if (!Number.isInteger(bookingId) || bookingId <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid booking ID.' })
+    }
+    await client.query('BEGIN')
+    const current = await client.query(
+      'SELECT id, status FROM bookings WHERE id = $1 AND customer_id = $2 FOR UPDATE',
+      [bookingId, req.customer.id]
+    )
+    if (current.rows.length === 0) {
+      await client.query('ROLLBACK')
+      return res.status(404).json({ success: false, message: 'Booking not found.' })
+    }
+    if (!['pending', 'approved'].includes(current.rows[0].status)) {
+      await client.query('ROLLBACK')
+      return res.status(409).json({ success: false, message: 'Only pending or approved bookings can be cancelled by the customer.' })
+    }
+    const updated = await client.query(
+      `UPDATE bookings SET status = 'cancelled' WHERE id = $1 RETURNING *`,
+      [bookingId]
+    )
+    await client.query(
+      `INSERT INTO booking_status_history (booking_id, previous_status, new_status, note)
+       VALUES ($1, $2, 'cancelled', 'Cancelled by customer')`,
+      [bookingId, current.rows[0].status]
+    )
+    await client.query('COMMIT')
+    return res.json({ success: true, message: 'Booking cancelled successfully.', booking: updated.rows[0] })
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {})
+    console.error('Cancel customer booking error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to cancel this booking.' })
+  } finally {
+    client.release()
+  }
+})
+
+// Customer rescheduling uses the same garage schedule and availability rules as admin rescheduling.
+app.patch('/api/customers/me/bookings/:id/reschedule', authenticateCustomer, async (req, res) => {
+  const client = await pool.connect()
+  try {
+    const bookingId = Number(req.params.id)
+    const { date, time } = req.body
+    if (!Number.isInteger(bookingId) || bookingId <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid booking ID.' })
+    }
+    if (typeof date !== 'string' || typeof time !== 'string') {
+      return res.status(400).json({ success: false, message: 'A valid appointment date and time are required.' })
+    }
+    const parsedDate = parseDateOnly(date)
+    const startMinutes = parseTimeToMinutes(time)
+    if (!parsedDate || startMinutes === null) {
+      return res.status(400).json({ success: false, message: 'A valid appointment date and time are required.' })
+    }
+    await client.query('BEGIN')
+    const currentResult = await client.query(
+      `SELECT * FROM bookings WHERE id = $1 AND customer_id = $2 FOR UPDATE`,
+      [bookingId, req.customer.id]
+    )
+    if (currentResult.rows.length === 0) {
+      await client.query('ROLLBACK')
+      return res.status(404).json({ success: false, message: 'Booking not found.' })
+    }
+    const current = currentResult.rows[0]
+    if (!['pending', 'approved'].includes(current.status)) {
+      await client.query('ROLLBACK')
+      return res.status(409).json({ success: false, message: 'Only pending or approved bookings can be rescheduled.' })
+    }
+    const todayResult = await client.query('SELECT CURRENT_DATE::text AS today')
+    if (date < todayResult.rows[0].today) {
+      await client.query('ROLLBACK')
+      return res.status(400).json({ success: false, message: 'Appointments cannot be scheduled in the past.' })
+    }
+    const schedule = getScheduleForDate(parsedDate)
+    if (!schedule) {
+      await client.query('ROLLBACK')
+      return res.status(400).json({ success: false, message: 'The garage is closed on Sundays.' })
+    }
+    const serviceResult = await client.query(
+      `SELECT COALESCE(s.duration_minutes, 60) AS duration_minutes
+       FROM bookings b LEFT JOIN services s ON s.id = b.service_id
+       WHERE b.id = $1`,
+      [bookingId]
+    )
+    const duration = Number(serviceResult.rows[0].duration_minutes)
+    const open = parseTimeToMinutes(schedule.open)
+    const close = parseTimeToMinutes(schedule.close)
+    if (startMinutes < open || startMinutes + duration > close || (startMinutes - open) % SLOT_INTERVAL_MINUTES !== 0) {
+      await client.query('ROLLBACK')
+      return res.status(400).json({ success: false, message: 'The selected time is outside the garage schedule or is not a valid appointment slot.' })
+    }
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1)::bigint)', [date])
+    const busy = await getBusyBookings(client, date, bookingId)
+    if (hasTimeConflict(startMinutes, duration, busy)) {
+      await client.query('ROLLBACK')
+      return res.status(409).json({ success: false, message: 'This appointment time is no longer available. Please choose another time.' })
+    }
+    const updated = await client.query(
+      `UPDATE bookings SET preferred_date = $1, preferred_time = $2 WHERE id = $3 RETURNING *`,
+      [date, time, bookingId]
+    )
+    await client.query('COMMIT')
+    return res.json({ success: true, message: 'Booking rescheduled successfully.', booking: updated.rows[0] })
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {})
+    console.error('Reschedule customer booking error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to reschedule this booking.' })
   } finally {
     client.release()
   }

@@ -17,6 +17,7 @@ import CustomerProtectedRoute from './components/CustomerProtectedRoute'
 import CustomerAuth from './pages/CustomerAuth'
 import CustomerProfile from './pages/CustomerProfile'
 import CustomerVehicles from './pages/CustomerVehicles'
+import CustomerBookings from './pages/CustomerBookings'
 
 import './index.css'
 
@@ -34,6 +35,7 @@ createRoot(document.getElementById('root')!).render(
         <Route element={<CustomerProtectedRoute />}>
           <Route path="/customer/profile" element={<CustomerProfile />} />
           <Route path="/customer/vehicles" element={<CustomerVehicles />} />
+          <Route path="/customer/bookings" element={<CustomerBookings />} />
         </Route>
 
         <Route element={<ProtectedRoute />}>

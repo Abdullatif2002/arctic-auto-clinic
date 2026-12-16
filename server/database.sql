@@ -94,3 +94,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_customer_vehicles_customer_registration
 
 CREATE INDEX IF NOT EXISTS idx_customer_vehicles_customer_id
     ON customer_vehicles (customer_id);
+
+
+-- Link bookings to customer accounts for customer booking history.
+ALTER TABLE bookings
+    ADD COLUMN IF NOT EXISTS customer_id INTEGER REFERENCES customers(id) ON DELETE SET NULL;
+
+
+CREATE INDEX IF NOT EXISTS idx_bookings_customer_created
+    ON bookings(customer_id, created_at DESC)
+    WHERE customer_id IS NOT NULL;
