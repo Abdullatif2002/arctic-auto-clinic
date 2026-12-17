@@ -14,6 +14,8 @@ interface Booking {
   created_at: string
 }
 
+const API = `${(import.meta.env.VITE_API_URL || 'http://localhost:5000').replace(/\/$/, '')}/api`
+
 function AdminDashboard() {
   const navigate = useNavigate()
 
@@ -43,7 +45,7 @@ function AdminDashboard() {
       setLoading(true)
       setError('')
 
-      const response = await fetch('http://localhost:5000/api/bookings', {
+      const response = await fetch(`${API}/bookings`, {
         headers: {
           Authorization: `Bearer ${token}`,
         },

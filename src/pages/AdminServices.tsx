@@ -26,6 +26,8 @@ const emptyForm: ServiceForm = {
   duration_minutes: '',
 }
 
+const API = `${(import.meta.env.VITE_API_URL || 'http://localhost:5000').replace(/\/$/, '')}/api`
+
 function AdminServices() {
   const navigate = useNavigate()
   const [services, setServices] = useState<Service[]>([])
@@ -52,7 +54,7 @@ function AdminServices() {
     try {
       setLoading(true)
       setError('')
-      const response = await fetch('http://localhost:5000/api/services')
+      const response = await fetch(`${API}/services`)
       const data = await response.json()
 
       if (!response.ok) {
@@ -124,8 +126,8 @@ function AdminServices() {
       const isEditing = editingService !== null
       const response = await fetch(
         isEditing
-          ? `http://localhost:5000/api/services/${editingService.id}`
-          : 'http://localhost:5000/api/services',
+          ? `${API}/services/${editingService.id}`
+          : `${API}/services`,
         {
           method: isEditing ? 'PUT' : 'POST',
           headers: {
@@ -178,7 +180,7 @@ function AdminServices() {
       setError('')
       setSuccess('')
       const response = await fetch(
-        `http://localhost:5000/api/services/${service.id}`,
+        `${API}/services/${service.id}`,
         {
           method: 'DELETE',
           headers: {
