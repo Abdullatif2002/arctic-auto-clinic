@@ -14,11 +14,17 @@ const authenticateAdmin = require('./authMiddleware')
 const authenticateCustomer = require('./customerAuthMiddleware')
 
 const app = express()
-const PORT = 5000
+const PORT = process.env.PORT || 5000
+
+const allowedOrigins = [
+  'http://localhost:5173',
+  process.env.FRONTEND_URL,
+].filter(Boolean)
 
 app.use(
   cors({
-    origin: 'http://localhost:5173',
+    origin: allowedOrigins,
+    credentials: true,
   }),
 )
 
@@ -150,13 +156,21 @@ if (!process.env.JWT_SECRET) {
 }
 
 // PostgreSQL connection
-const pool = new Pool({
-  user: process.env.DB_USER,
-  host: process.env.DB_HOST,
-  database: process.env.DB_NAME,
-  password: process.env.DB_PASSWORD,
-  port: Number(process.env.DB_PORT),
-})
+const pool = process.env.DATABASE_URL
+  ? new Pool({
+      connectionString: process.env.DATABASE_URL,
+      // Hosted PostgreSQL providers such as Neon require TLS.
+      ssl: process.env.NODE_ENV === 'production'
+        ? { rejectUnauthorized: false }
+        : undefined,
+    })
+  : new Pool({
+      user: process.env.DB_USER,
+      host: process.env.DB_HOST,
+      database: process.env.DB_NAME,
+      password: process.env.DB_PASSWORD,
+      port: Number(process.env.DB_PORT || 5432),
+    })
 
 // Check database connection
 pool.connect()
@@ -2090,5 +2104,5 @@ app.post('/api/admin/payments/:id/refund', authenticateAdmin, async (req, res) =
 
 // Start server
 app.listen(PORT, () => {
-  console.log(`Server is running at http://localhost:${PORT}`)
+  console.log(`Server is running on port ${PORT}`)
 })
