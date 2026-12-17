@@ -317,7 +317,6 @@ Developed as a collaborative software development project by:
 
 - Abdul Latif Khan
 - Ainun Nahar Riya
-- Masrur Hasan
 
 ## License
 
