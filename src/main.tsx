@@ -18,6 +18,8 @@ import CustomerAuth from './pages/CustomerAuth'
 import CustomerProfile from './pages/CustomerProfile'
 import CustomerVehicles from './pages/CustomerVehicles'
 import CustomerBookings from './pages/CustomerBookings'
+import CustomerPayments from './pages/CustomerPayments'
+import AdminPayments from './pages/AdminPayments'
 
 import './index.css'
 
@@ -36,12 +38,14 @@ createRoot(document.getElementById('root')!).render(
           <Route path="/customer/profile" element={<CustomerProfile />} />
           <Route path="/customer/vehicles" element={<CustomerVehicles />} />
           <Route path="/customer/bookings" element={<CustomerBookings />} />
+          <Route path="/customer/payments" element={<CustomerPayments />} />
         </Route>
 
         <Route element={<ProtectedRoute />}>
           <Route path="/admin" element={<AdminDashboard />} />
           <Route path="/admin/bookings" element={<AdminBookings />} />
           <Route path="/admin/services" element={<AdminServices />} />
+          <Route path="/admin/payments" element={<AdminPayments />} />
         </Route>
 
         <Route path="*" element={<Navigate to="/" replace />} />

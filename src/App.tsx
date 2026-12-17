@@ -108,6 +108,13 @@ function App() {
                     <span>📅</span> My Bookings
                   </Link>
                   <Link
+                    to="/customer/payments"
+                    onClick={() => setIsAccountMenuOpen(false)}
+                    className="mt-1 flex items-center gap-2 rounded-lg px-3 py-2.5 text-sm font-semibold text-[#52616a] hover:bg-[#fff5f0] hover:text-[#d95e32]"
+                  >
+                    <span>💳</span> My Payments &amp; Invoices
+                  </Link>
+                  <Link
                     to="/customer/vehicles"
                     onClick={() => setIsAccountMenuOpen(false)}
                     className="mt-1 flex items-center gap-2 rounded-lg px-3 py-2.5 text-sm font-semibold text-[#52616a] hover:bg-[#fff5f0] hover:text-[#d95e32]"
