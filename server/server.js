@@ -9,6 +9,7 @@ const jwt = require('jsonwebtoken')
 const fs = require('fs')
 const path = require('path')
 const crypto = require('crypto')
+const Stripe = require('stripe')
 const authenticateAdmin = require('./authMiddleware')
 const authenticateCustomer = require('./customerAuthMiddleware')
 
@@ -20,6 +21,91 @@ app.use(
     origin: 'http://localhost:5173',
   }),
 )
+
+// Stripe webhook must receive the untouched request body for signature verification.
+app.post('/api/payments/stripe/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
+  const stripeSecret = process.env.STRIPE_SECRET_KEY
+  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET
+  if (!stripeSecret || !webhookSecret) {
+    return res.status(503).json({ success: false, message: 'Stripe webhook is not configured.' })
+  }
+
+  let event
+  try {
+    const stripe = new Stripe(stripeSecret)
+    event = stripe.webhooks.constructEvent(req.body, req.headers['stripe-signature'], webhookSecret)
+  } catch (error) {
+    console.error('Stripe webhook signature error:', error.message)
+    return res.status(400).send(`Webhook Error: ${error.message}`)
+  }
+
+  const client = await pool.connect()
+  try {
+    const alreadyProcessed = await client.query(
+      'SELECT 1 FROM stripe_webhook_events WHERE stripe_event_id = $1', [event.id]
+    )
+    if (alreadyProcessed.rows.length > 0) return res.json({ received: true, duplicate: true })
+
+    await client.query('BEGIN')
+    if (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') {
+      const session = event.data.object
+      if (event.type === 'checkout.session.completed' && session.payment_status !== 'paid') {
+        await client.query(
+          `INSERT INTO stripe_webhook_events (stripe_event_id, event_type) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+          [event.id, event.type]
+        )
+        await client.query('COMMIT')
+        return res.json({ received: true })
+      }
+      const paymentIntentId = typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id
+      const update = await client.query(
+        `UPDATE payments
+         SET status = 'paid', stripe_payment_intent_id = COALESCE($1, stripe_payment_intent_id),
+             paid_at = COALESCE(paid_at, CURRENT_TIMESTAMP), updated_at = CURRENT_TIMESTAMP
+         WHERE stripe_checkout_session_id = $2
+         RETURNING invoice_id`,
+        [paymentIntentId || null, session.id]
+      )
+      if (update.rows[0]) {
+        await client.query("UPDATE invoices SET status = 'paid', paid_at = COALESCE(paid_at, CURRENT_TIMESTAMP), updated_at = CURRENT_TIMESTAMP WHERE id = $1", [update.rows[0].invoice_id])
+      }
+    } else if (event.type === 'checkout.session.expired' || event.type === 'checkout.session.async_payment_failed' || event.type === 'payment_intent.payment_failed') {
+      const object = event.data.object
+      if (event.type === 'checkout.session.expired' || event.type === 'checkout.session.async_payment_failed') {
+        await client.query("UPDATE payments SET status = 'failed', updated_at = CURRENT_TIMESTAMP WHERE stripe_checkout_session_id = $1 AND status <> 'paid'", [object.id])
+      } else {
+        await client.query("UPDATE payments SET status = 'failed', updated_at = CURRENT_TIMESTAMP WHERE stripe_payment_intent_id = $1 AND status <> 'paid'", [object.id])
+      }
+    } else if (event.type === 'charge.refunded') {
+      const charge = event.data.object
+      const paymentIntentId = typeof charge.payment_intent === 'string' ? charge.payment_intent : charge.payment_intent?.id
+      if (paymentIntentId) {
+        const update = await client.query(
+          `UPDATE payments SET status = CASE WHEN $1 >= amount_cents THEN 'refunded' ELSE 'partially_refunded' END,
+             refunded_cents = $1, updated_at = CURRENT_TIMESTAMP
+           WHERE stripe_payment_intent_id = $2 RETURNING invoice_id, status`,
+          [charge.amount_refunded, paymentIntentId]
+        )
+        if (update.rows[0] && update.rows[0].status === 'refunded') {
+          await client.query("UPDATE invoices SET status = 'refunded', updated_at = CURRENT_TIMESTAMP WHERE id = $1", [update.rows[0].invoice_id])
+        }
+      }
+    }
+    await client.query(
+      `INSERT INTO stripe_webhook_events (stripe_event_id, event_type)
+       VALUES ($1, $2) ON CONFLICT (stripe_event_id) DO NOTHING`,
+      [event.id, event.type]
+    )
+    await client.query('COMMIT')
+    return res.json({ received: true })
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {})
+    console.error('Stripe webhook processing error:', error.message)
+    return res.status(500).json({ success: false, message: 'Webhook processing failed.' })
+  } finally {
+    client.release()
+  }
+})
 
 app.use(express.json({ limit: '7mb' }))
 
@@ -1809,6 +1895,198 @@ app.delete('/api/customers/me/profile-picture', authenticateCustomer, async (req
   }
 })
 
+
+// ==================================================
+// PAYMENT, INVOICE AND REFUND APIs
+// ==================================================
+function getStripeClient() {
+  if (!process.env.STRIPE_SECRET_KEY) return null
+  return new Stripe(process.env.STRIPE_SECRET_KEY)
+}
+
+// Admin creates an invoice only after the service has been completed.
+app.post('/api/admin/bookings/:id/invoice', authenticateAdmin, async (req, res) => {
+  const client = await pool.connect()
+  try {
+    const bookingId = Number(req.params.id)
+    if (!Number.isInteger(bookingId) || bookingId <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid booking ID.' })
+    }
+    await client.query('BEGIN')
+    const bookingResult = await client.query(
+      `SELECT b.*, COALESCE(s.price, 0)::numeric(10,2) AS service_price
+       FROM bookings b LEFT JOIN services s ON s.id = b.service_id
+       WHERE b.id = $1 FOR UPDATE OF b`, [bookingId]
+    )
+    const booking = bookingResult.rows[0]
+    if (!booking) {
+      await client.query('ROLLBACK')
+      return res.status(404).json({ success: false, message: 'Booking not found.' })
+    }
+    if (booking.status !== 'completed') {
+      await client.query('ROLLBACK')
+      return res.status(409).json({ success: false, message: 'An invoice can only be issued after the booking is completed.' })
+    }
+    if (!booking.customer_id) {
+      await client.query('ROLLBACK')
+      return res.status(409).json({ success: false, message: 'This booking is not linked to a customer account. Ask the customer to contact the clinic.' })
+    }
+    const existing = await client.query('SELECT * FROM invoices WHERE booking_id = $1', [bookingId])
+    if (existing.rows[0]) {
+      await client.query('COMMIT')
+      return res.json({ success: true, invoice: existing.rows[0], message: 'Invoice already exists.' })
+    }
+    const amountCents = Math.round(Number(booking.service_price) * 100)
+    if (!Number.isSafeInteger(amountCents) || amountCents <= 0) {
+      await client.query('ROLLBACK')
+      return res.status(409).json({ success: false, message: 'The service must have a valid price before invoicing.' })
+    }
+    const invoiceNumber = `AAC-${new Date().getFullYear()}-${String(bookingId).padStart(6, '0')}`
+    const invoiceResult = await client.query(
+      `INSERT INTO invoices (invoice_number, booking_id, customer_id, amount_cents, currency, status, description, issued_by_admin_id)
+       VALUES ($1, $2, $3, $4, 'eur', 'open', $5, $6) RETURNING *`,
+      [invoiceNumber, bookingId, booking.customer_id, amountCents, `Service: ${booking.service}`, req.admin.id]
+    )
+    await client.query('COMMIT')
+    return res.status(201).json({ success: true, invoice: invoiceResult.rows[0] })
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {})
+    console.error('Create invoice error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to create invoice.' })
+  } finally {
+    client.release()
+  }
+})
+
+// Admin invoice and payment overview.
+app.get('/api/admin/payments', authenticateAdmin, async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT i.*, b.customer_name, b.email, b.service, b.preferred_date,
+              p.id AS payment_id, p.status AS payment_status, p.provider, p.paid_at,
+              p.refunded_cents, p.created_at AS payment_created_at
+       FROM invoices i JOIN bookings b ON b.id = i.booking_id
+       LEFT JOIN LATERAL (SELECT * FROM payments WHERE invoice_id = i.id ORDER BY created_at DESC LIMIT 1) p ON TRUE
+       ORDER BY i.created_at DESC, i.id DESC`
+    )
+    return res.json({ success: true, invoices: result.rows })
+  } catch (error) {
+    console.error('Admin payments error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to retrieve payments.' })
+  }
+})
+
+// Customer invoice and payment history.
+app.get('/api/customers/me/payments', authenticateCustomer, async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT i.id AS invoice_id, i.invoice_number, i.booking_id, i.amount_cents, i.currency,
+              i.status AS invoice_status, i.description, i.issued_at, i.paid_at,
+              b.service, b.preferred_date,
+              p.id AS payment_id, p.status AS payment_status, p.provider, p.created_at AS payment_created_at
+       FROM invoices i JOIN bookings b ON b.id = i.booking_id
+       LEFT JOIN LATERAL (SELECT * FROM payments WHERE invoice_id = i.id ORDER BY created_at DESC LIMIT 1) p ON TRUE
+       WHERE i.customer_id = $1 ORDER BY i.created_at DESC, i.id DESC`, [req.customer.id]
+    )
+    return res.json({ success: true, payments: result.rows })
+  } catch (error) {
+    console.error('Customer payments error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to retrieve your payment history.' })
+  }
+})
+
+// Customer requests a hosted Stripe Checkout session for their own open invoice.
+app.post('/api/customers/me/invoices/:id/checkout', authenticateCustomer, async (req, res) => {
+  const stripe = getStripeClient()
+  if (!stripe) return res.status(503).json({ success: false, message: 'Online payments are not configured yet.' })
+  const client = await pool.connect()
+  try {
+    const invoiceId = Number(req.params.id)
+    if (!Number.isInteger(invoiceId) || invoiceId <= 0) return res.status(400).json({ success: false, message: 'Invalid invoice ID.' })
+    await client.query('BEGIN')
+    const invoiceResult = await client.query(
+      `SELECT i.*, c.email, c.name FROM invoices i
+       JOIN customers c ON c.id = i.customer_id
+       WHERE i.id = $1 AND i.customer_id = $2 FOR UPDATE OF i`, [invoiceId, req.customer.id]
+    )
+    const invoice = invoiceResult.rows[0]
+    if (!invoice) {
+      await client.query('ROLLBACK')
+      return res.status(404).json({ success: false, message: 'Invoice not found.' })
+    }
+    if (invoice.status === 'paid') {
+      await client.query('ROLLBACK')
+      return res.status(409).json({ success: false, message: 'This invoice has already been paid.' })
+    }
+    if (invoice.status !== 'open') {
+      await client.query('ROLLBACK')
+      return res.status(409).json({ success: false, message: 'This invoice is not payable.' })
+    }
+    const existing = await client.query(
+      `SELECT * FROM payments WHERE invoice_id = $1 AND status = 'pending' AND checkout_expires_at > CURRENT_TIMESTAMP ORDER BY created_at DESC LIMIT 1`, [invoiceId]
+    )
+    if (existing.rows[0]?.stripe_checkout_session_id) {
+      const session = await stripe.checkout.sessions.retrieve(existing.rows[0].stripe_checkout_session_id)
+      if (session.url && session.status === 'open') {
+        await client.query('COMMIT')
+        return res.json({ success: true, checkout_url: session.url })
+      }
+    }
+    const session = await stripe.checkout.sessions.create({
+      mode: 'payment',
+      customer_email: invoice.email,
+      client_reference_id: String(invoice.id),
+      metadata: { invoice_id: String(invoice.id), customer_id: String(req.customer.id), booking_id: String(invoice.booking_id) },
+      line_items: [{
+        quantity: 1,
+        price_data: {
+          currency: invoice.currency,
+          unit_amount: invoice.amount_cents,
+          product_data: { name: `Arctic Auto Clinic invoice ${invoice.invoice_number}`, description: invoice.description },
+        },
+      }],
+      success_url: `${process.env.FRONTEND_URL || 'http://localhost:5173'}/customer/payments?payment=success&session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${process.env.FRONTEND_URL || 'http://localhost:5173'}/customer/payments?payment=cancelled`,
+    })
+    await client.query(
+      `INSERT INTO payments (invoice_id, customer_id, amount_cents, currency, status, provider, stripe_checkout_session_id, checkout_expires_at)
+       VALUES ($1, $2, $3, $4, 'pending', 'stripe', $5, to_timestamp($6))`,
+      [invoice.id, req.customer.id, invoice.amount_cents, invoice.currency, session.id, session.expires_at]
+    )
+    await client.query('COMMIT')
+    return res.json({ success: true, checkout_url: session.url })
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {})
+    console.error('Create checkout session error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to start checkout. Please try again.' })
+  } finally {
+    client.release()
+  }
+})
+
+// Admin issues a Stripe refund for a paid payment.
+app.post('/api/admin/payments/:id/refund', authenticateAdmin, async (req, res) => {
+  const stripe = getStripeClient()
+  if (!stripe) return res.status(503).json({ success: false, message: 'Stripe is not configured.' })
+  const client = await pool.connect()
+  try {
+    const paymentId = Number(req.params.id)
+    if (!Number.isInteger(paymentId) || paymentId <= 0) return res.status(400).json({ success: false, message: 'Invalid payment ID.' })
+    const paymentResult = await client.query('SELECT * FROM payments WHERE id = $1', [paymentId])
+    const payment = paymentResult.rows[0]
+    if (!payment) return res.status(404).json({ success: false, message: 'Payment not found.' })
+    if (payment.status !== 'paid' || !payment.stripe_payment_intent_id) {
+      return res.status(409).json({ success: false, message: 'Only Stripe payments confirmed as paid can be refunded.' })
+    }
+    const refund = await stripe.refunds.create({ payment_intent: payment.stripe_payment_intent_id }, { idempotencyKey: `aac-payment-${payment.id}-refund` })
+    return res.json({ success: true, refund: { id: refund.id, status: refund.status }, message: 'Refund request submitted. Payment status will update through the Stripe webhook.' })
+  } catch (error) {
+    console.error('Refund payment error:', error.message)
+    return res.status(500).json({ success: false, message: 'Unable to process refund.' })
+  } finally {
+    client.release()
+  }
+})
 
 // Start server
 app.listen(PORT, () => {
